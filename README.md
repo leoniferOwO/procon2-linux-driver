@@ -53,7 +53,7 @@ Buttons are mapped **by position**, like Steam does: the bottom face button is a
 | − / + / Home | Back / Start / Guide |
 | L3 / R3, D-pad, sticks | same |
 
-Not mapped: GL/GR, C, Capture, rumble and gyro (the Xbox 360 controller has none of these).
+Rumble works. Not mapped: GL/GR, C, Capture and gyro (the Xbox 360 controller has none of these).
 
 ## ⚠️ Notes
 
@@ -72,6 +72,6 @@ controller and described the problem, Claude did the rest. It works on my machin
 
 ## 🙏 Credits
 
-The USB protocol (init sequence, calibration reads, report format) comes from
+The USB protocol (init sequence, calibration reads, report format, rumble encoding) comes from
 [SDL](https://github.com/libsdl-org/SDL)'s Switch 2 driver (`src/joystick/hidapi/SDL_hidapi_switch2.c`). Thanks to
 its developers for the reverse engineering.

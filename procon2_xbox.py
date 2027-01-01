@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 """Userspace driver: USB Switch 2 Pro Controller (057e:2069) -> virtual Xbox 360 pad.
 
-Protocol (init sequence, flash reads, report 0x09 layout) follows SDL's
+Protocol (init sequence, flash reads, report 0x09 layout, rumble) follows SDL's
 src/joystick/hidapi/SDL_hidapi_switch2.c. Buttons are mapped by position
 (Nintendo B = Xbox A, Nintendo A = Xbox B, ...), like Steam does.
 Exits when the controller is missing or unplugged; the systemd unit restarts it.
 """
 import ctypes
+import select
 import sys
+import time
 
 import evdev
 from evdev import ecodes as e
 
 VID, PID = 0x057E, 0x2069
-HID_IFACE, HID_EP_IN = 0, 0x81
+HID_IFACE, HID_EP_IN, HID_EP_OUT = 0, 0x81, 0x01
 CMD_IFACE, CMD_EP_OUT, CMD_EP_IN = 1, 0x02, 0x82
+RUMBLE_INTERVAL = 0.012
+RUMBLE_MAX = 29000  # out of 65535: SDL's cap, full strength could damage the controller
+RUMBLE_HIGH_FREQ, RUMBLE_LOW_FREQ = 0x187, 0x112
 
 INIT = [
     [0x07, 0x91, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00],
@@ -110,7 +115,7 @@ def parse_report(d, cal_l, cal_r):
     return s
 
 
-def make_xbox_pad():
+def make_xbox_pad(rumble=False):
     stick = evdev.AbsInfo(0, -32768, 32767, 16, 128, 0)
     trig = evdev.AbsInfo(0, 0, 255, 0, 0, 0)
     hat = evdev.AbsInfo(0, -1, 1, 0, 0, 0)
@@ -119,9 +124,70 @@ def make_xbox_pad():
         e.EV_ABS: [(e.ABS_X, stick), (e.ABS_Y, stick), (e.ABS_RX, stick), (e.ABS_RY, stick),
                    (e.ABS_Z, trig), (e.ABS_RZ, trig), (e.ABS_HAT0X, hat), (e.ABS_HAT0Y, hat)],
     }
+    if rumble:  # the caller must then answer the force feedback requests games send to the pad
+        caps[e.EV_FF] = [e.FF_RUMBLE, e.FF_GAIN]
     # Xbox 360 VID/PID so Steam, SDL and xpad-style mappings recognise it
     return evdev.UInput(caps, name="Microsoft X-Box 360 pad", vendor=0x045E, product=0x028E,
                         version=0x110, bustype=e.BUS_USB)
+
+
+def rumble_data(strong, weak, seq):
+    """strong/weak are 0..65535. Each side gets a header and four packed 10-bit values."""
+    low, high = strong * RUMBLE_MAX // 65535 >> 6, weak * RUMBLE_MAX // 65535 >> 6
+    bits = RUMBLE_HIGH_FREQ | high << 10 | RUMBLE_LOW_FREQ << 20 | low << 30
+    side = (bytes([0x50 | seq & 0xF]) + bits.to_bytes(5, "little")).ljust(16, b"\0")
+    return side * 2
+
+
+class Rumble:
+    """Plays the force feedback effects that games upload to the virtual pad."""
+    # shortcut: effect start delay is ignored, add it if a game turns out to use it
+
+    def __init__(self, write):
+        """write(data) sends 32 bytes to the controller and returns False if it could not."""
+        self.write, self.effects, self.playing = write, {}, {}
+        self.gain, self.seq, self.next, self.active = 65535, 0, 0.0, False
+
+    def handle(self, pad):
+        for ev in pad.read():
+            if ev.type == e.EV_UINPUT and ev.code == e.UI_FF_UPLOAD:  # the game blocks until we answer
+                up = pad.begin_upload(ev.value)
+                r = up.effect.u.ff_rumble_effect
+                self.effects[up.effect.id] = (r.strong_magnitude, r.weak_magnitude, up.effect.ff_replay.length)
+                up.retval = 0
+                pad.end_upload(up)
+            elif ev.type == e.EV_UINPUT and ev.code == e.UI_FF_ERASE:
+                er = pad.begin_erase(ev.value)
+                self.effects.pop(er.effect_id, None)
+                self.playing.pop(er.effect_id, None)
+                er.retval = 0
+                pad.end_erase(er)
+            elif ev.type == e.EV_FF and ev.code == e.FF_GAIN:
+                self.gain = ev.value
+            elif ev.type == e.EV_FF:
+                self.playing.pop(ev.code, None)
+                if ev.value and ev.code in self.effects:  # value = how many times to repeat
+                    ms = self.effects[ev.code][2]
+                    self.playing[ev.code] = time.monotonic() + ms * ev.value / 1000 if ms else float("inf")
+
+    def tick(self):
+        """Sends a packet when one is due. Returns the seconds until the next one, or None when idle."""
+        now = time.monotonic()
+        self.playing = {i: end for i, end in self.playing.items() if end > now}
+        levels = [self.effects[i] for i in self.playing]
+        strong = max((v[0] for v in levels), default=0) * self.gain // 65535
+        weak = max((v[1] for v in levels), default=0) * self.gain // 65535
+        if not (strong or weak or self.active):
+            return None
+        if now >= self.next:
+            self.send(strong, weak)
+            self.next = now + RUMBLE_INTERVAL
+        return max(0.0, self.next - now)
+
+    def send(self, strong, weak):
+        if self.write(rumble_data(strong, weak, self.seq)):  # if not, active stays as it was, so a stop is retried
+            self.seq += 1
+            self.active = bool(strong or weak)
 
 
 def main():
@@ -143,9 +209,17 @@ def main():
             bulk_cmd(h, cmd)
         print(f"controller ready (calibration L={cal_l} R={cal_r})", flush=True)
 
-        pad, last = make_xbox_pad(), {}
+        def write_rumble(data):
+            sent = ctypes.c_int()
+            packet = (b"\x02" + data).ljust(64, b"\0")
+            return usb.libusb_interrupt_transfer(h, HID_EP_OUT, packet, 64, ctypes.byref(sent), 20) == 0
+
+        pad, last, rumble = make_xbox_pad(rumble=True), {}, Rumble(write_rumble)
         n, buf = ctypes.c_int(), ctypes.create_string_buffer(64)
-        while True:
+        while True:  # the controller reports every 4 ms, which also paces the rumble
+            if select.select([pad], [], [], 0)[0]:
+                rumble.handle(pad)
+            rumble.tick()
             r = usb.libusb_interrupt_transfer(h, HID_EP_IN, buf, 64, ctypes.byref(n), 1000)
             if r == LIBUSB_ERROR_TIMEOUT:
                 continue
