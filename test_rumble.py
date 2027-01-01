@@ -8,7 +8,7 @@ import procon2_xbox as drv
 
 # same bytes as SDL's EncodeHDRumble(0x187, high, 0x112, low)
 for strong, weak in ((0, 0), (65535, 0), (0, 65535), (12345, 54321)):
-    lo, hi = strong * 29000 // 65535, weak * 29000 // 65535
+    lo, hi = strong * 20000 // 65535, weak * 20000 // 65535
     sdl = bytes([0x87, hi >> 4 & 0xFC | 1, hi >> 12 | 0x112 << 4 & 0xFF, lo & 0xC0 | 0x112 >> 4 & 0x3F, lo >> 8])
     data = drv.rumble_data(strong, weak, 3)
     assert len(data) == 32 and data[0] == data[16] == 0x53 and data[1:6] == data[17:22] == sdl

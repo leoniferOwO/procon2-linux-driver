@@ -18,7 +18,7 @@ VID, PID = 0x057E, 0x2069
 HID_IFACE, HID_EP_IN, HID_EP_OUT = 0, 0x81, 0x01
 CMD_IFACE, CMD_EP_OUT, CMD_EP_IN = 1, 0x02, 0x82
 RUMBLE_INTERVAL = 0.012
-RUMBLE_MAX = 29000  # out of 65535: SDL's cap, full strength could damage the controller
+RUMBLE_MAX = 20000  # out of 65535, tuned by feel. Never above 29000: SDL's cap, more could damage the controller
 RUMBLE_HIGH_FREQ, RUMBLE_LOW_FREQ = 0x187, 0x112
 
 INIT = [
